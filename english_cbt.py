@@ -265,6 +265,70 @@ def _call_gemini_safe(contents, models_to_try):
             continue
     raise RuntimeError(f"AI models temporarily busy ({last_error}). Please try again.")
 
+JAMB_ENGLISH_QUOTAS = [
+    ("1. Comprehension Passage (1 single passage with 5 questions)", 5),
+    ("2. Cloze Test / Register (1 single passage with 10 numbered gaps)", 10),
+    ("3. Reading Text: Wounds to Wings by Samuel Adekoya (from the merged novel section at the end of the PDF)", 10),
+    ("4. Sentence Interpretation & Idioms", 5),
+    ("5. Antonyms (Opposite in Meaning)", 5),
+    ("6. Synonyms (Nearest in Meaning)", 5),
+    ("7. Sentence Completion & Grammatical Structure", 10),
+    ("8. Oral Forms: Vowels, Consonants & Rhymes", 6),
+    ("9. Oral Forms: Word Stress & Emphatic Stress", 4),
+]
+
+def _extract_section_batch(pdf_doc, section_label, target_count, total_pages, all_questions, models_to_try):
+    if target_count <= 0:
+        return
+    is_novel = "wounds to wings" in section_label.lower()
+    snippets = [q.question_text[:45] for q in all_questions[-40:]]
+    already = ("Do NOT repeat: " + " | ".join(snippets) + ". ") if snippets else ""
+    novel_note = (
+        "IMPORTANT: Scan the merged 'Wounds to Wings' section at the VERY END of this PDF. "
+        if is_novel else ""
+    )
+    prompt = (
+        f"Scan the {total_pages}-page Use of English PDF and extract up to {target_count + 2} distinct past questions strictly for: {section_label}. "
+        f"{novel_note}{already}"
+        "Prioritize newest years (2026 down to 2012) first. "
+        "PASSAGES: If this is Comprehension or Cloze Test, extract questions from ONE single passage and copy that full passage into 'passage_text' for every question; otherwise set passage_text to ''. "
+        "Record 4-digit 'year' (2027 if unstated on Wounds to Wings, else 0) and source_type='Past UTME'. "
+        "Use **bold** or UPPERCASE for underlined/stressed parts. "
+        "Provide option_a..option_d WITHOUT prefix letters ('A.', etc.) and set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D'. "
+        "Give a crisp 2-sentence explanation."
+    )
+    resp = _call_gemini_safe([pdf_doc, prompt], models_to_try)
+    parsed = Quiz.model_validate_json(resp.text)
+    added = 0
+    for q in parsed.questions:
+        if added >= target_count:
+            break
+        q.correct_letter = q.correct_letter.strip().upper()[:1]
+        q.source_type = "Past UTME"
+        if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
+            all_questions.append(q)
+            added += 1
+
+    shortfall = target_count - added
+    if shortfall > 0:
+        fill_prompt = (
+            f"Using the attached PDF (especially the 'Wounds to Wings' section at the end if selected), create {shortfall} authentic JAMB UTME questions strictly for: {section_label}. "
+            "If Comprehension or Cloze Test, include a realistic UTME passage in 'passage_text'; otherwise ''. "
+            "Set year=2027, source_type='UTME-Style Practice', option_a..option_d WITHOUT prefix letters, correct_letter strictly UPPERCASE 'A'-'D', and a crisp 2-sentence explanation."
+        )
+        f_resp = _call_gemini_safe([pdf_doc, fill_prompt], models_to_try)
+        f_parsed = Quiz.model_validate_json(f_resp.text)
+        f_added = 0
+        for q in f_parsed.questions:
+            if f_added >= shortfall:
+                break
+            q.correct_letter = q.correct_letter.strip().upper()[:1]
+            q.source_type = "UTME-Style Practice"
+            q.year = 2027
+            if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
+                all_questions.append(q)
+                f_added += 1
+
 def generate_quiz_with_fallback(pdf_doc, selected_str, num_q, total_pages, topic_count=1):
     models_to_try = [
         "gemini-2.5-flash",
@@ -272,103 +336,25 @@ def generate_quiz_with_fallback(pdf_doc, selected_str, num_q, total_pages, topic
         "gemini-2.5-flash-lite",
     ]
     all_questions = []
-    batch_size = 40
     status_box = st.empty()
-    has_novel = "wounds to wings" in selected_str.lower()
-    is_full_mock = topic_count >= 5
 
-    for round_idx in range(4):
-        if len(all_questions) >= num_q:
-            break
-        needed = min(batch_size, (num_q - len(all_questions)) + 6)
-        status_box.info(f"Scanning Use of English PDF (Batch {round_idx + 1})... ({len(all_questions)} / {num_q} ready)")
-
-        already_extracted = ""
-        if all_questions:
-            snippets = [q.question_text[:50] for q in all_questions[-55:]]
-            already_extracted = "Do NOT repeat any of these questions: " + " | ".join(snippets) + ". "
-
-        novel_hint = (
-            "IMPORTANT: A dedicated section on 'Wounds to Wings' by Samuel Adekoya is merged at the VERY END (final pages) of this PDF. Scan those final pages thoroughly for 'Wounds to Wings' questions. "
-            if has_novel
-            else ""
-        )
-
-        blueprint_rule = (
-            "FOLLOW OFFICIAL JAMB UTME USE OF ENGLISH EXAM BLUEPRINT PROPORTIONS: "
-            "~25% Comprehension & Cloze Test (5 comprehension + 10 cloze in a 60Q exam), "
-            "~42% Lexis & Structure (antonyms, synonyms, sentence interpretation, grammatical structure), "
-            "~17% Reading Text 'Wounds to Wings' by Samuel Adekoya (10 questions in a 60Q exam, pulled from the final pages merged at the back of the PDF), "
-            "and ~16% Oral Forms (vowels, consonants, rhymes, word stress, emphatic stress). "
-            if is_full_mock
-            else ""
-        )
-
-        year_focus = (
-            "Prioritize newest years first (2026 down to 2015), then fill from 2014 down to 1995. "
-            if round_idx == 0
-            else "Search all remaining pages and older years (2014 down to 1985) for any missed questions on this topic. "
-        )
-
-        prompt = (
-            f"Scan the entire {total_pages}-page Use of English PDF and extract up to {needed} distinct past/practice questions on: {selected_str}. "
-            f"{blueprint_rule}"
-            f"{novel_hint}"
-            f"{year_focus}"
-            f"{already_extracted}"
-            "STRICT JAMB UTME 2027 SYLLABUS SCOPE: Only include questions matching the selected Use of English section(s). "
-            "PASSAGES & CLOZE TESTS: If a question belongs to a Comprehension passage or Cloze test, include the full reading passage in 'passage_text' for EVERY question tied to that passage so the student can read it on screen; otherwise set passage_text to ''. "
-            "Record the 4-digit exam year in 'year' (use 2027 for Wounds to Wings questions if no year is printed, or 0 if unstated) and set source_type to 'Past UTME'. "
-            "Preserve underlined/italicized target words using **bold** or UPPERCASE (for stress syllables) and clean phonetic symbols (/i:/, /θ/, /ʃ/, etc.). "
-            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters ('A.', 'B.', etc.). "
-            "Verify the PDF answer key carefully and set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D'. "
-            "Give a crisp, accurate 2-sentence explanation of why the correct option is right."
-        )
-
-        response = _call_gemini_safe([pdf_doc, prompt], models_to_try)
-        batch_quiz = Quiz.model_validate_json(response.text)
-        added_this_round = 0
-        for q in batch_quiz.questions:
-            q.correct_letter = q.correct_letter.strip().upper()[:1]
-            q.source_type = "Past UTME"
-            if q.correct_letter not in ("A", "B", "C", "D"):
-                continue
-            if not _is_duplicate(q, all_questions):
-                all_questions.append(q)
-                added_this_round += 1
-
-        if added_this_round == 0:
-            break
-
-    shortfall = num_q - len(all_questions)
-    if shortfall > 0:
-        status_box.info(
-            f"Found {len(all_questions)} questions in PDF. Generating {shortfall} UTME-style question(s) from the PDF content to complete {num_q}..."
-        )
-        existing_snippets = " | ".join([q.question_text[:50] for q in all_questions[-40:]])
-        fill_prompt = (
-            f"Using the attached PDF (especially the 'Wounds to Wings' section merged at the very end of the PDF if 'Wounds to Wings' is selected), create {shortfall} original, authentic JAMB UTME multiple-choice questions on: {selected_str}. "
-            f"{blueprint_rule}"
-            f"Do NOT duplicate any of these existing questions: {existing_snippets}. "
-            "If generating Comprehension or Cloze Test questions, include a realistic UTME passage in 'passage_text'. Otherwise set passage_text to ''. "
-            "Set year to 2027 and source_type to 'UTME-Style Practice'. "
-            "Provide option_a, option_b, option_c, option_d WITHOUT prefix letters. "
-            "Set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D', and provide a crisp 2-sentence explanation."
-        )
-        fill_resp = _call_gemini_safe([pdf_doc, fill_prompt], models_to_try)
-        fill_quiz = Quiz.model_validate_json(fill_resp.text)
-        for q in fill_quiz.questions:
-            q.correct_letter = q.correct_letter.strip().upper()[:1]
-            q.source_type = "UTME-Style Practice"
-            q.year = 2027
-            if q.correct_letter in ("A", "B", "C", "D") and not _is_duplicate(q, all_questions):
-                all_questions.append(q)
+    if topic_count >= 5:
+        scale = num_q / 60.0
+        scaled_plan = [(sec, max(1, round(cnt * scale))) for sec, cnt in JAMB_ENGLISH_QUOTAS]
+        for idx_s, (sec_label, sec_quota) in enumerate(scaled_plan):
+            if len(all_questions) >= num_q:
+                break
+            remaining_needed = num_q - len(all_questions)
+            take = min(sec_quota, remaining_needed)
+            status_box.info(f"Building UTME Section {idx_s + 1}/9: {sec_label[:35]}... ({len(all_questions)}/{num_q})")
+            _extract_section_batch(pdf_doc, sec_label, take, total_pages, all_questions, models_to_try)
+    else:
+        status_box.info(f"Extracting {num_q} questions for selected section(s)...")
+        _extract_section_batch(pdf_doc, selected_str, num_q, total_pages, all_questions, models_to_try)
 
     status_box.empty()
-    past_qs = sorted([q for q in all_questions if q.source_type == "Past UTME"], key=lambda x: x.year, reverse=True)
-    style_qs = [q for q in all_questions if q.source_type != "Past UTME"]
-    final_qs = (past_qs + style_qs)[:num_q]
-    return Quiz(questions=final_qs)
+    return Quiz(questions=all_questions[:num_q])
+
 def render_calculator():
     calc_html = """
     <div style="background:#ffffff; border:1px solid #cbd5e1; border-radius:8px; padding:10px; font-family:sans-serif;">
