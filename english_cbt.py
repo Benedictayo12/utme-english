@@ -5,6 +5,7 @@ from google.genai.errors import APIError
 from pydantic import BaseModel
 from pypdf import PdfReader
 import time, glob, json, random, os, re
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 class Question(BaseModel):
@@ -335,20 +336,39 @@ def generate_quiz_with_fallback(pdf_doc, selected_str, num_q, total_pages, topic
         "gemini-3.6-flash",
         "gemini-3.8-flash",
     ]
-    all_questions = []
     status_box = st.empty()
 
     if topic_count >= 5:
         scale = num_q / 60.0
         scaled_plan = [(sec, max(1, round(cnt * scale))) for sec, cnt in JAMB_ENGLISH_QUOTAS]
-        for idx_s, (sec_label, sec_quota) in enumerate(scaled_plan):
-            if len(all_questions) >= num_q:
-                break
-            remaining_needed = num_q - len(all_questions)
-            take = min(sec_quota, remaining_needed)
-            status_box.info(f"Building UTME Section {idx_s + 1}/9: {sec_label[:35]}... ({len(all_questions)}/{num_q})")
-            _extract_section_batch(pdf_doc, sec_label, take, total_pages, all_questions, models_to_try)
+        status_box.info(f"Extracting all 9 UTME English sections simultaneously ({num_q} questions)...")
+
+        def fetch_one_section(item):
+            sec_label, sec_quota = item
+            sec_qs = []
+            _extract_section_batch(pdf_doc, sec_label, sec_quota, total_pages, sec_qs, models_to_try)
+            return sec_qs
+
+        results_by_idx = {}
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            future_map = {
+                executor.submit(fetch_one_section, plan_item): idx_s
+                for idx_s, plan_item in enumerate(scaled_plan)
+            }
+            done_count = 0
+            for future in as_completed(future_map):
+                idx_s = future_map[future]
+                results_by_idx[idx_s] = future.result()
+                done_count += 1
+                status_box.info(f"Completed {done_count}/9 UTME English sections...")
+
+        all_questions = []
+        for idx_s in range(len(scaled_plan)):
+            for q in results_by_idx.get(idx_s, []):
+                if not _is_duplicate(q, all_questions):
+                    all_questions.append(q)
     else:
+        all_questions = []
         status_box.info(f"Extracting {num_q} questions for selected section(s)...")
         _extract_section_batch(pdf_doc, selected_str, num_q, total_pages, all_questions, models_to_try)
 
