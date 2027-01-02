@@ -1,9 +1,10 @@
 import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
+from google.genai import types
 from google.genai.errors import APIError
 from pydantic import BaseModel
-from pypdf import PdfReader
+import fitz  # PyMuPDF for fast local text extraction
 import time, glob, json, random, os, re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -152,10 +153,21 @@ if not st.session_state.authenticated:
     st.stop()
 
 api_key = st.secrets["GEMINI_API_KEY"]
-client = genai.Client(api_key=api_key)
+client = genai.Client(api_key=api_key, http_options={"timeout": 60000})
 
 HISTORY_FILE = "english_exam_history.json"
 RECOVERY_FILE = "english_active_sessions.json"
+ENG_SUBKEYWORDS = {
+    "comprehension": ["passage", "author", "writer", "according to", "infer", "tone", "title", "expression"],
+    "cloze": ["passage", "gap", "numbered", "blank", "register", "context"],
+    "wounds": ["wounds to wings", "samuel adekoya", "adekoya", "novel", "character", "chapter"],
+    "interpretation": ["nearest in meaning", "interpretation", "idiom", "means that", "implies", "underlined"],
+    "antonyms": ["opposite in meaning", "antonym", "contrary"],
+    "synonyms": ["nearest in meaning", "synonym", "closest in meaning"],
+    "completion": ["complete", "best completes", "grammatical", "concord", "tense", "preposition", "clause"],
+    "vowels": ["vowel", "consonant", "rhyme", "phonetic", "sound", "symbol", "same sound"],
+    "stress": ["stress", "emphatic", "syllable", "capital", "uppercase", "interrogative"]
+}
 
 def load_json_file(path, default_val):
     if os.path.exists(path):
@@ -199,32 +211,70 @@ def clear_active_progress(student_name):
     if key in sessions:
         del sessions[key]
         save_json_file(RECOVERY_FILE, sessions)
-def get_full_english_pdf():
-    if "uploaded_pdf_name" in st.session_state:
-        try:
-            existing = client.files.get(name=st.session_state.uploaded_pdf_name)
-            if existing.state.name == "ACTIVE":
-                return existing, st.session_state.get("uploaded_pdf_pages", 300)
-        except Exception:
-            pass
 
+@st.cache_resource(ttl=86400, show_spinner=False)
+def get_full_english_pdf():
     pdf_files = glob.glob("*.pdf")
     if not pdf_files:
         st.error("No PDF file found in the GitHub repository!")
         st.stop()
+    local_path = pdf_files[0]
 
-    reader = PdfReader(pdf_files[0])
-    total_pages = len(reader.pages)
+    doc = fitz.open(local_path)
+    total_pages = len(doc)
+    pages_text = []
+    for i, page in enumerate(doc):
+        txt = page.get_text("text").strip()
+        if txt:
+            pages_text.append((i + 1, txt))
 
-    uploaded = client.files.upload(file=pdf_files[0], config={"mime_type": "application/pdf"})
-    while uploaded.state.name == "PROCESSING":
-        time.sleep(1)
-        uploaded = client.files.get(name=uploaded.name)
+    return pages_text, total_pages
 
-    st.session_state.uploaded_pdf_name = uploaded.name
-    st.session_state.uploaded_pdf_pages = total_pages
-    return uploaded, total_pages
+def _select_english_pages(pages_text: list[tuple[int, str]], section_str: str, max_chars: int = 55000) -> str:
+    low_sec = section_str.lower()
+    # Special rule: Wounds to Wings is at the very end of the PDF
+    if "wounds to wings" in low_sec or "adekoya" in low_sec:
+        tail_pages = pages_text[-40:]
+        chunks = []
+        total_len = 0
+        for page_num, txt in reversed(tail_pages):
+            block = f"\n--- [PDF PAGE {page_num}] ---\n{txt}"
+            if total_len + len(block) > max_chars:
+                break
+            chunks.append(block)
+            total_len += len(block)
+        return "".join(reversed(chunks))
 
+    base_words = re.findall(r"[a-z]{4,}", low_sec)
+    keywords = set(base_words)
+    for bw in base_words:
+        if bw in ENG_SUBKEYWORDS:
+            keywords.update(ENG_SUBKEYWORDS[bw])
+
+    recent_years = tuple(str(y) for y in range(2026, 2014, -1))
+    older_years = tuple(str(y) for y in range(2014, 1984, -1))
+
+    scored = []
+    for page_num, txt in pages_text:
+        low = txt.lower()
+        kw_score = sum(low.count(kw) for kw in keywords)
+        has_recent = any(y in txt for y in recent_years)
+        has_older = any(y in txt for y in older_years)
+        year_boost = 600 if has_recent else (200 if has_older else 0)
+        total_score = (kw_score * 10) + year_boost
+        scored.append((total_score, page_num, txt))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    chunks = []
+    total_len = 0
+    for score, page_num, txt in scored:
+        block = f"\n--- [PDF PAGE {page_num}] ---\n{txt}"
+        if total_len + len(block) > max_chars:
+            break
+        chunks.append(block)
+        total_len += len(block)
+    return "".join(chunks)
 def _clean_text_key(text: str) -> str:
     return re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
 
@@ -246,13 +296,16 @@ def _call_gemini_safe(contents, models_to_try):
     last_error = None
     for model_name in models_to_try:
         try:
+            cfg_kwargs = {
+                "response_mime_type": "application/json",
+                "response_schema": Quiz,
+            }
+            if "lite" not in model_name:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
             return client.models.generate_content(
                 model=model_name,
                 contents=contents,
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": Quiz,
-                },
+                config=types.GenerateContentConfig(**cfg_kwargs),
             )
         except APIError as e:
             last_error = e
@@ -278,27 +331,28 @@ JAMB_ENGLISH_QUOTAS = [
     ("9. Oral Forms: Word Stress & Emphatic Stress", 4),
 ]
 
-def _extract_section_batch(pdf_doc, section_label, target_count, total_pages, all_questions, models_to_try):
+def _extract_section_batch(pages_text, section_label, target_count, total_pages, all_questions, models_to_try):
     if target_count <= 0:
         return
     is_novel = "wounds to wings" in section_label.lower()
-    snippets = [q.question_text[:45] for q in all_questions[-40:]]
-    already = ("Do NOT repeat: " + " | ".join(snippets) + ". ") if snippets else ""
+    relevant_text = _select_english_pages(pages_text, section_label, max_chars=55000)
     novel_note = (
-        "IMPORTANT: Scan the merged 'Wounds to Wings' section at the VERY END of this PDF. "
+        "IMPORTANT: These pages are from the 'Wounds to Wings' novel section at the end of the PDF. Extract authentic questions on the novel. "
         if is_novel else ""
     )
     prompt = (
-        f"Scan the {total_pages}-page Use of English PDF and extract up to {target_count + 2} distinct past questions strictly for: {section_label}. "
-        f"{novel_note}{already}"
-        "Prioritize newest years (2026 down to 2012) first. "
+        f"You are given extracted pages from a {total_pages}-page past UTME Use of English PDF. "
+        f"Extract up to {target_count + 2} distinct past questions strictly for: {section_label}. "
+        f"{novel_note}"
+        "Prioritize newest years (2026 down to 2012) first, then older years (2011 down to 1990). "
         "PASSAGES: If this is Comprehension or Cloze Test, extract questions from ONE single passage and copy that full passage into 'passage_text' for every question; otherwise set passage_text to ''. "
         "Record 4-digit 'year' (2027 if unstated on Wounds to Wings, else 0) and source_type='Past UTME'. "
         "Use **bold** or UPPERCASE for underlined/stressed parts. "
         "Provide option_a..option_d WITHOUT prefix letters ('A.', etc.) and set correct_letter strictly to UPPERCASE 'A', 'B', 'C', or 'D'. "
-        "Give a crisp 2-sentence explanation."
+        "Give a crisp 1-sentence explanation.\n\n"
+        f"PDF CONTENT:\n{relevant_text}"
     )
-    resp = _call_gemini_safe([pdf_doc, prompt], models_to_try)
+    resp = _call_gemini_safe([prompt], models_to_try)
     parsed = Quiz.model_validate_json(resp.text)
     added = 0
     for q in parsed.questions:
@@ -313,11 +367,11 @@ def _extract_section_batch(pdf_doc, section_label, target_count, total_pages, al
     shortfall = target_count - added
     if shortfall > 0:
         fill_prompt = (
-            f"Using the attached PDF (especially the 'Wounds to Wings' section at the end if selected), create {shortfall} authentic JAMB UTME questions strictly for: {section_label}. "
+            f"Create {shortfall} authentic JAMB UTME 2027 syllabus Use of English questions strictly for: {section_label}. "
             "If Comprehension or Cloze Test, include a realistic UTME passage in 'passage_text'; otherwise ''. "
-            "Set year=2027, source_type='UTME-Style Practice', option_a..option_d WITHOUT prefix letters, correct_letter strictly UPPERCASE 'A'-'D', and a crisp 2-sentence explanation."
+            "Set year=2027, source_type='UTME-Style Practice', option_a..option_d WITHOUT prefix letters, correct_letter strictly UPPERCASE 'A'-'D', and a crisp 1-sentence explanation."
         )
-        f_resp = _call_gemini_safe([pdf_doc, fill_prompt], models_to_try)
+        f_resp = _call_gemini_safe([fill_prompt], models_to_try)
         f_parsed = Quiz.model_validate_json(f_resp.text)
         f_added = 0
         for q in f_parsed.questions:
@@ -330,23 +384,18 @@ def _extract_section_batch(pdf_doc, section_label, target_count, total_pages, al
                 all_questions.append(q)
                 f_added += 1
 
-def generate_quiz_with_fallback(pdf_doc, selected_str, num_q, total_pages, topic_count=1):
-    models_to_try = [
-        "gemini-3.5-flash-lite",
-        "gemini-3.6-flash",
-        "gemini-3.8-flash",
-    ]
-    status_box = st.empty()
+@st.cache_data(ttl=3600, show_spinner=False)
+def _fetch_cached_english_questions(_pages_text, selected_str: str, num_q: int, total_pages: int, topic_count: int) -> list[dict]:
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.5-flash"]
 
     if topic_count >= 5:
         scale = num_q / 60.0
         scaled_plan = [(sec, max(1, round(cnt * scale))) for sec, cnt in JAMB_ENGLISH_QUOTAS]
-        status_box.info(f"Extracting all 9 UTME English sections simultaneously ({num_q} questions)...")
 
         def fetch_one_section(item):
             sec_label, sec_quota = item
             sec_qs = []
-            _extract_section_batch(pdf_doc, sec_label, sec_quota, total_pages, sec_qs, models_to_try)
+            _extract_section_batch(_pages_text, sec_label, sec_quota, total_pages, sec_qs, models_to_try)
             return sec_qs
 
         results_by_idx = {}
@@ -355,12 +404,9 @@ def generate_quiz_with_fallback(pdf_doc, selected_str, num_q, total_pages, topic
                 executor.submit(fetch_one_section, plan_item): idx_s
                 for idx_s, plan_item in enumerate(scaled_plan)
             }
-            done_count = 0
             for future in as_completed(future_map):
                 idx_s = future_map[future]
                 results_by_idx[idx_s] = future.result()
-                done_count += 1
-                status_box.info(f"Completed {done_count}/9 UTME English sections...")
 
         all_questions = []
         for idx_s in range(len(scaled_plan)):
@@ -369,12 +415,14 @@ def generate_quiz_with_fallback(pdf_doc, selected_str, num_q, total_pages, topic
                     all_questions.append(q)
     else:
         all_questions = []
-        status_box.info(f"Extracting {num_q} questions for selected section(s)...")
-        _extract_section_batch(pdf_doc, selected_str, num_q, total_pages, all_questions, models_to_try)
+        _extract_section_batch(_pages_text, selected_str, num_q, total_pages, all_questions, models_to_try)
 
-    status_box.empty()
-    return Quiz(questions=all_questions[:num_q])
+    return [q.model_dump() for q in all_questions[:num_q]]
 
+def generate_quiz_with_fallback(pages_text, selected_str, num_q, total_pages, topic_count=1):
+    raw_list = _fetch_cached_english_questions(pages_text, selected_str, num_q, total_pages, topic_count)
+    qs = [Question.model_validate(item) for item in raw_list]
+    return Quiz(questions=qs)
 def render_calculator():
     calc_html = """
     <div style="background:#ffffff; border:1px solid #cbd5e1; border-radius:8px; padding:10px; font-family:sans-serif;">
@@ -515,7 +563,6 @@ def show_timer():
         if remaining == 0:
             st.session_state.submitted = True
             st.rerun()
-
 if "quiz" not in st.session_state:
     st.markdown("### UTME Use of English Practice Setup")
     student_name = st.text_input("Candidate Name", placeholder="Enter your full name")
@@ -581,11 +628,11 @@ if "quiz" not in st.session_state:
                 st.warning("Please enter your name and select at least one section.")
             else:
                 selected_str = "Full UTME Mock Pattern: " + ", ".join(topics) if len(topics) >= 5 else ", ".join(topics)
-                with st.spinner("Scanning Use of English PDF and preparing questions..."):
+                with st.spinner(f"Preparing {num_q} Use of English questions..."):
                     try:
-                        pdf_doc, total_pages = get_full_english_pdf()
+                        pages_text, total_pages = get_full_english_pdf()
                         quiz_obj = generate_quiz_with_fallback(
-                            pdf_doc, selected_str, num_q, total_pages, topic_count=len(topics)
+                            pages_text, selected_str, num_q, total_pages, topic_count=len(topics)
                         )
                         actual_count = len(quiz_obj.questions)
                         if actual_count == 0:
@@ -605,7 +652,6 @@ if "quiz" not in st.session_state:
                         st.error(f"Google API Error ({e.code}): {e.message}")
                     except Exception as e:
                         st.error(f"Could not prepare exam: {e}")
-
     with tab_saved:
         uploaded_pack = st.file_uploader("Upload a saved Exam Pack (.json)", type=["json"])
         if uploaded_pack is not None:
@@ -720,11 +766,11 @@ if "quiz" not in st.session_state:
                             data=pack_str,
                             file_name=f"UTME_English_{rec.get('student', 'Exam')}_{idx_rev + 1}.json",
                             mime="application/json",
-                            key=f"dl_hist_{orig_index}",
+                            key=f"dl_hist_{idx_rev}",
                             use_container_width=True,
                         )
                 with hc2:
-                    if has_qs and st.button("Retake Now", key=f"retake_hist_{orig_index}", use_container_width=True):
+                    if has_qs and st.button("Retake Now", key=f"retake_hist_{idx_rev}", use_container_width=True):
                         if not student_name.strip():
                             st.warning("Enter your Candidate Name above first.")
                         else:
@@ -740,7 +786,7 @@ if "quiz" not in st.session_state:
                             st.rerun()
                 if hc3 is not None:
                     with hc3:
-                        if st.button("Delete", key=f"del_hist_{orig_index}", use_container_width=True):
+                        if st.button("Delete", key=f"del_hist_{idx_rev}", use_container_width=True):
                             history_records.pop(orig_index)
                             save_json_file(HISTORY_FILE, history_records)
                             st.rerun()
