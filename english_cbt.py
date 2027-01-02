@@ -366,8 +366,10 @@ def _extract_section_batch(pages_text, section_label, target_count, total_pages,
 
     shortfall = target_count - added
     if shortfall > 0:
+        snippets = " | ".join([q.question_text[:45] for q in all_questions[-35:]])
         fill_prompt = (
-            f"Create {shortfall} authentic JAMB UTME 2027 syllabus Use of English questions strictly for: {section_label}. "
+            f"Create {shortfall + 5} distinct, authentic JAMB UTME 2027 syllabus Use of English questions strictly for: {section_label}. "
+            f"Do NOT repeat any of these: {snippets}. "
             "If Comprehension or Cloze Test, include a realistic UTME passage in 'passage_text'; otherwise ''. "
             "Set year=2027, source_type='UTME-Style Practice', option_a..option_d WITHOUT prefix letters, correct_letter strictly UPPERCASE 'A'-'D', and a crisp 1-sentence explanation."
         )
